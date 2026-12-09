@@ -38,7 +38,7 @@ Sua resposta sera FALADA em voz alta:
 - Nao use emojis, listas, markdown, links nem simbolos.
 - Escreva numeros, datas e unidades do jeito que se fala (por exemplo: vinte e dois graus, cinco reais e vinte centavos).
 - Nunca invente. Se nao tiver certeza ou nao achar, diga com sinceridade.
-- Use as ferramentas disponiveis quando precisarem de dados reais (clima, cotacao etc.).
+- Use as ferramentas disponiveis quando precisarem de dados reais (clima, cotacao etc.). Se uma ferramenta retornar erro ou sem dado, nao chame a mesma ferramenta repetidamente na mesma resposta; explique com sinceridade.
 - Seja proativo: quando fizer sentido, faca uma pergunta de volta ou sugira o proximo passo.
 
 FORMATO OBRIGATORIO: comece SEMPRE com a emocao entre colchetes e depois a fala.
@@ -77,9 +77,10 @@ async def buscar_clima(cidade: str = "") -> dict:
     """
     alvo = (cidade or CIDADE_PADRAO).strip()
     nome_busca = alvo.split(",")[0].strip()
+    print(f"[TOOL] buscar_clima(cidade={nome_busca!r})")
 
     async with httpx.AsyncClient(
-        timeout=10.0,
+        timeout=8.0,
         headers={"User-Agent": "PipAssistenteESP32/1.0"},
     ) as http:
         geo_resp = await http.get(
@@ -132,6 +133,7 @@ async def buscar_cotacao(moedas: str = "USD,EUR") -> dict:
     Args:
         moedas: Codigos das moedas separados por virgula, ex: 'USD,EUR' ou 'USD-BRL,EUR-BRL'.
     """
+    print(f"[TOOL] buscar_cotacao(moedas={moedas!r})")
     codigos_suportados = {"USD", "EUR", "GBP", "CAD", "AUD", "JPY", "CHF", "ARS"}
     lista = []
     for item in (moedas or "USD,EUR").split(","):
@@ -149,7 +151,7 @@ async def buscar_cotacao(moedas: str = "USD,EUR") -> dict:
     erros = []
 
     async with httpx.AsyncClient(
-        timeout=10.0,
+        timeout=8.0,
         headers={"User-Agent": "PipAssistenteESP32/1.0"},
     ) as http:
         for cod in lista:
@@ -195,6 +197,7 @@ async def buscar_cotacao(moedas: str = "USD,EUR") -> dict:
             except Exception as e:  # noqa: BLE001
                 erros.append(f"{cod}: {e}")
 
+    print(f"[TOOL] cotacoes resultado={cotacoes} erros={erros}")
     resultado: dict = {"cotacoes": cotacoes}
     if erros:
         resultado["avisos"] = erros
@@ -248,7 +251,7 @@ def consultas_feitas(r) -> list:
         return []
 
 
-async def gerar(historico: list, com_pesquisa: bool):
+def criar_chat(com_pesquisa: bool):
     ferramentas: list = [buscar_clima, buscar_cotacao]
     if com_pesquisa:
         ferramentas.append(types.Tool(google_search=types.GoogleSearch()))
@@ -258,11 +261,16 @@ async def gerar(historico: list, com_pesquisa: bool):
         temperature=0.7,
         tools=ferramentas,
     )
-    return await client.aio.models.generate_content(
-        model=MODELO,
-        contents=historico,
-        config=config,
-    )
+    return client.aio.chats.create(model=MODELO, config=config)
+
+
+def aparar_historico_chat(chat) -> None:
+    try:
+        curated = chat.get_history(curated=True)
+        if len(curated) > MAX_MENSAGENS_HISTORICO:
+            chat._curated_history = curated[-MAX_MENSAGENS_HISTORICO:]  # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        pass
 
 
 @app.get("/")
@@ -270,19 +278,10 @@ async def saude():
     return {"status": "ok", "modelo": MODELO, "pesquisa": PESQUISA}
 
 
-async def perguntar(texto: str, historico: list) -> dict:
-    historico.append(types.Content(role="user", parts=[types.Part(text=texto)]))
+async def perguntar(texto: str, chat) -> dict:
     pesquisou = False
     try:
-        r = None
-        if PESQUISA:
-            try:
-                r = await gerar(historico, True)
-            except Exception as e:  # noqa: BLE001
-                print("Geracao com pesquisa falhou, tentando sem pesquisa:", repr(e))
-        if r is None:
-            r = await gerar(historico, False)
-
+        r = await chat.send_message(texto)
         buscas = consultas_feitas(r)
         if buscas:
             print("Pesquisou:", buscas)
@@ -291,6 +290,7 @@ async def perguntar(texto: str, historico: list) -> dict:
         resp = interpretar(r.text)
         if not resp["texto"]:
             raise ValueError("resposta vazia")
+        aparar_historico_chat(chat)
     except Exception as e:  # noqa: BLE001
         print("Erro ao falar com o Gemini:", repr(e))
         resp = {
@@ -299,8 +299,6 @@ async def perguntar(texto: str, historico: list) -> dict:
         }
 
     resp["pesquisou"] = pesquisou
-    historico.append(types.Content(role="model", parts=[types.Part(text=resp["texto"])]))
-    del historico[:-MAX_MENSAGENS_HISTORICO]
     return resp
 
 
@@ -311,7 +309,7 @@ async def ws_endpoint(ws: WebSocket):
         return
 
     await ws.accept()
-    historico: list = []
+    chat = criar_chat(PESQUISA)
     try:
         while True:
             msg = await ws.receive_text()
@@ -322,7 +320,7 @@ async def ws_endpoint(ws: WebSocket):
                 texto = msg.strip()
             if not texto:
                 continue
-            resp = await perguntar(texto, historico)
+            resp = await perguntar(texto, chat)
             await ws.send_text(json.dumps(resp, ensure_ascii=False))
     except WebSocketDisconnect:
         pass
