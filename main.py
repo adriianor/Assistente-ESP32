@@ -10,7 +10,7 @@ from google import genai
 from google.genai import types
 import httpx
 
-MODELO = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+MODELO = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 TOKEN = os.getenv("DEVICE_TOKEN", "")
 PESQUISA = os.getenv("PESQUISA", "0") == "1"
 CIDADE_PADRAO = os.getenv("CIDADE", "Guarapuava, Parana, Brasil").strip()
