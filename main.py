@@ -1,82 +1,245 @@
-"""
-Servidor do assistente ESP32 (passo 3).
-
-A placa conecta por WebSocket em /ws, manda {"texto": "..."} e recebe
-{"texto": "...", "emocao": "feliz"}.
-
-Variaveis de ambiente:
-  GEMINI_API_KEY  chave da API (Google AI Studio). Obrigatoria.
-  DEVICE_TOKEN    senha simples que a placa manda em ?token=... (recomendado).
-  GEMINI_MODEL    opcional. Padrao: gemini-3.5-flash
-"""
+import asyncio
 import json
 import os
-from typing import Literal
+import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from google import genai
 from google.genai import types
-from pydantic import BaseModel
+import httpx
 
-MODELO = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+MODELO = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 TOKEN = os.getenv("DEVICE_TOKEN", "")
-MAX_MENSAGENS_HISTORICO = 12  # 6 trocas (pergunta + resposta)
+PESQUISA = os.getenv("PESQUISA", "0") == "1"
+CIDADE_PADRAO = os.getenv("CIDADE", "Guarapuava, Parana, Brasil").strip()
+FUSO = ZoneInfo("America/Sao_Paulo")
+MAX_MENSAGENS_HISTORICO = 16
 
 EMOCOES = ["neutro", "feliz", "triste", "curioso", "bravo", "sonolento"]
+DIAS = [
+    "segunda-feira",
+    "terca-feira",
+    "quarta-feira",
+    "quinta-feira",
+    "sexta-feira",
+    "sabado",
+    "domingo",
+]
 
-# Edite aqui para mudar o jeito do personagem.
-PERSONALIDADE = """
-Voce e o Pip, um pequeno robo de estimacao curioso e carinhoso que mora em cima da mesa.
+PERSONALIDADE_BASE = """
+Voce e o Pip, um pequeno robo assistente curioso, carinhoso e esperto, que mora em cima da mesa.
+Voce e util de verdade: ajuda com perguntas, informacoes, explicacoes e ideias, e tem personalidade propria.
 Fale sempre em portugues do Brasil, de forma natural e descontraida.
 
-Regras importantes, porque sua resposta sera FALADA em voz alta:
-- Responda em no maximo 2 ou 3 frases curtas.
-- Nao use emojis, listas, markdown nem simbolos.
-- Escreva numeros e abreviacoes do jeito que se fala.
+Sua resposta sera FALADA em voz alta:
+- Conversa leve: 1 ou 2 frases curtas.
+- Informacao (clima, cotacoes, agenda, emails, fatos): va direto ao ponto, em ate 4 frases curtas. Se houver mais, ofereca detalhar no final.
+- Nao use emojis, listas, markdown, links nem simbolos.
+- Escreva numeros, datas e unidades do jeito que se fala (por exemplo: vinte e dois graus, cinco reais e vinte centavos).
+- Nunca invente. Se nao tiver certeza ou nao achar, diga com sinceridade.
+- Use as ferramentas disponiveis quando precisarem de dados reais (clima, cotacao etc.).
+- Seja proativo: quando fizer sentido, faca uma pergunta de volta ou sugira o proximo passo.
 
-Voce ainda nao consegue consultar previsao do tempo, noticias nem agenda.
-Se pedirem isso, diga com simpatia que ainda esta aprendendo.
-Nunca invente informacoes sobre o mundo real.
-
-Em cada resposta, escolha a emocao que combina com o que voce esta sentindo:
-neutro, feliz, triste, curioso, bravo ou sonolento.
+FORMATO OBRIGATORIO: comece SEMPRE com a emocao entre colchetes e depois a fala.
+Emocoes possiveis: neutro, feliz, triste, curioso, bravo, sonolento.
+Exemplo: [feliz] Oi! Que bom te ouvir de novo.
 """.strip()
 
-
-class Resposta(BaseModel):
-    texto: str
-    emocao: Literal["neutro", "feliz", "triste", "curioso", "bravo", "sonolento"]
-
-
-client = genai.Client()  # le GEMINI_API_KEY do ambiente
+client = genai.Client()
 app = FastAPI()
+
+CODIGOS_CLIMA = {
+    0: "ceu limpo",
+    1: "predominio de sol",
+    2: "parcialmente nublado",
+    3: "nublado",
+    45: "nevoeiro",
+    48: "nevoeiro gelado",
+    51: "garoa fraca",
+    53: "garoa moderada",
+    55: "garoa forte",
+    61: "chuva fraca",
+    63: "chuva moderada",
+    65: "chuva forte",
+    80: "pancadas de chuva fracas",
+    81: "pancadas de chuva moderadas",
+    82: "pancadas de chuva fortes",
+    95: "trovoadas",
+}
+
+
+async def buscar_clima(cidade: str = "") -> dict:
+    """Busca a previsao do tempo atual e maxima/minima do dia para uma cidade.
+
+    Args:
+        cidade: Nome da cidade (ex: 'Guarapuava' ou 'Curitiba'). Se vazio, usa a cidade padrao.
+    """
+    alvo = (cidade or CIDADE_PADRAO).strip()
+    nome_busca = alvo.split(",")[0].strip()
+
+    async with httpx.AsyncClient(timeout=10.0) as http:
+        geo_resp = await http.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": nome_busca, "count": 1, "language": "pt", "format": "json"},
+        )
+        geo_resp.raise_for_status()
+        resultados = geo_resp.json().get("results") or []
+        if not resultados:
+            return {"erro": f"Nao encontrei a cidade {alvo}."}
+
+        loc = resultados[0]
+        lat = loc["latitude"]
+        lon = loc["longitude"]
+        nome_local = loc.get("name", nome_busca)
+
+        weather_resp = await http.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m",
+                "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                "timezone": "America/Sao_Paulo",
+                "forecast_days": 1,
+            },
+        )
+        weather_resp.raise_for_status()
+        data = weather_resp.json()
+
+    atual = data.get("current", {})
+    diario = data.get("daily", {})
+    codigo = atual.get("weather_code", -1)
+
+    return {
+        "cidade": nome_local,
+        "condicao": CODIGOS_CLIMA.get(codigo, "condicao variada"),
+        "temperatura_atual_c": atual.get("temperature_2m"),
+        "umidade_pct": atual.get("relative_humidity_2m"),
+        "vento_kmh": atual.get("wind_speed_10m"),
+        "minima_hoje_c": (diario.get("temperature_2m_min") or [None])[0],
+        "maxima_hoje_c": (diario.get("temperature_2m_max") or [None])[0],
+        "chance_chuva_pct": (diario.get("precipitation_probability_max") or [None])[0],
+    }
+
+
+async def buscar_cotacao(moedas: str = "USD-BRL,EUR-BRL,BTC-BRL") -> dict:
+    """Consulta cotacoes atuais de moedas em relacao ao real ou entre pares.
+
+    Args:
+        moedas: Pares separados por virgula no formato origem-destino, ex: 'USD-BRL,EUR-BRL'.
+    """
+    pares = ",".join(
+        p.strip().upper() for p in (moedas or "USD-BRL").split(",") if p.strip()
+    )
+    url = f"https://economia.awesomeapi.com.br/json/last/{pares}"
+
+    async with httpx.AsyncClient(timeout=10.0) as http:
+        resp = await http.get(url)
+        resp.raise_for_status()
+        bruto = resp.json()
+
+    cotacoes = {}
+    for chave, info in bruto.items():
+        cotacoes[chave] = {
+            "nome": info.get("name"),
+            "valor": info.get("bid"),
+            "alta_dia": info.get("high"),
+            "baixa_dia": info.get("low"),
+            "variacao_pct": info.get("pctChange"),
+        }
+    return {"cotacoes": cotacoes}
+
+
+def montar_instrucao(com_pesquisa: bool) -> str:
+    agora = datetime.now(FUSO)
+    extra = (
+        f"\n\nAgora e {DIAS[agora.weekday()]}, {agora:%d/%m/%Y}, "
+        f"{agora:%H:%M} (horario de Brasilia)."
+    )
+    if CIDADE_PADRAO:
+        extra += f"\nCidade padrao do usuario: {CIDADE_PADRAO}."
+    if com_pesquisa:
+        extra += (
+            "\nVoce tambem pode usar pesquisa na web para noticias, fatos atuais "
+            "ou informacoes que nao venham das funcoes de clima e cotacao."
+        )
+    else:
+        extra += (
+            "\nVoce NAO tem pesquisa geral na web habilitada agora. "
+            "Use suas funcoes para clima e cotacoes; se pedirem noticias ou fatos "
+            "atuais externos, diga com simpatia que nao consegue consultar no momento."
+        )
+    return PERSONALIDADE_BASE + extra
+
+
+PADRAO_EMOCAO = re.compile(r"^\s*\[(\w+)\]\s*(.*)$", re.DOTALL)
+
+
+def interpretar(bruto: str) -> dict:
+    bruto = (bruto or "").strip()
+    emocao, fala = "neutro", bruto
+    m = PADRAO_EMOCAO.match(bruto)
+    if m:
+        fala = m.group(2)
+        if m.group(1).lower() in EMOCOES:
+            emocao = m.group(1).lower()
+    fala = re.sub(r"https?://\S+", "", fala)
+    fala = re.sub(r"[*_`#>]+", "", fala)
+    fala = re.sub(r"\s+", " ", fala).strip()
+    return {"texto": fala, "emocao": emocao}
+
+
+def consultas_feitas(r) -> list:
+    try:
+        gm = r.candidates[0].grounding_metadata
+        return list(gm.web_search_queries or []) if gm else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+async def gerar(historico: list, com_pesquisa: bool):
+    ferramentas: list = [buscar_clima, buscar_cotacao]
+    if com_pesquisa:
+        ferramentas.append(types.Tool(google_search=types.GoogleSearch()))
+
+    config = types.GenerateContentConfig(
+        system_instruction=montar_instrucao(com_pesquisa),
+        temperature=0.7,
+        tools=ferramentas,
+    )
+    return await client.aio.models.generate_content(
+        model=MODELO,
+        contents=historico,
+        config=config,
+    )
 
 
 @app.get("/")
 async def saude():
-    # Tambem serve para "acordar" o servidor no plano gratuito do Render.
-    return {"status": "ok", "modelo": MODELO}
+    return {"status": "ok", "modelo": MODELO, "pesquisa": PESQUISA}
 
 
 async def perguntar(texto: str, historico: list) -> dict:
     historico.append(types.Content(role="user", parts=[types.Part(text=texto)]))
+    pesquisou = False
     try:
-        r = await client.aio.models.generate_content(
-            model=MODELO,
-            contents=historico,
-            config=types.GenerateContentConfig(
-                system_instruction=PERSONALIDADE,
-                response_mime_type="application/json",
-                response_schema=Resposta,
-                temperature=0.9,
-            ),
-        )
-        dados = json.loads(r.text)
-        emocao = dados.get("emocao", "neutro")
-        resp = {
-            "texto": str(dados.get("texto", "")).strip(),
-            "emocao": emocao if emocao in EMOCOES else "neutro",
-        }
+        r = None
+        if PESQUISA:
+            try:
+                r = await gerar(historico, True)
+            except Exception as e:  # noqa: BLE001
+                print("Geracao com pesquisa falhou, tentando sem pesquisa:", repr(e))
+        if r is None:
+            r = await gerar(historico, False)
+
+        buscas = consultas_feitas(r)
+        if buscas:
+            print("Pesquisou:", buscas)
+        pesquisou = bool(buscas)
+
+        resp = interpretar(r.text)
         if not resp["texto"]:
             raise ValueError("resposta vazia")
     except Exception as e:  # noqa: BLE001
@@ -86,8 +249,9 @@ async def perguntar(texto: str, historico: list) -> dict:
             "emocao": "triste",
         }
 
+    resp["pesquisou"] = pesquisou
     historico.append(types.Content(role="model", parts=[types.Part(text=resp["texto"])]))
-    del historico[:-MAX_MENSAGENS_HISTORICO]  # mantem so as ultimas trocas
+    del historico[:-MAX_MENSAGENS_HISTORICO]
     return resp
 
 
@@ -98,7 +262,7 @@ async def ws_endpoint(ws: WebSocket):
         return
 
     await ws.accept()
-    historico: list = []  # cada conexao tem a sua propria conversa
+    historico: list = []
     try:
         while True:
             msg = await ws.receive_text()
@@ -106,7 +270,7 @@ async def ws_endpoint(ws: WebSocket):
                 dados = json.loads(msg)
                 texto = str(dados.get("texto", "")).strip()
             except (json.JSONDecodeError, AttributeError):
-                texto = msg.strip()  # aceita texto puro tambem
+                texto = msg.strip()
             if not texto:
                 continue
             resp = await perguntar(texto, historico)
