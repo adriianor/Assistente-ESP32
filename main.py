@@ -176,7 +176,7 @@ async def buscar_cotacao(moedas: str = "USD,EUR") -> dict:
                 "https://olinda.bcb.gov.br/olinda/servico/PTAX/versao/v1/odata/"
                 f"CotacaoMoedaPeriodo(moeda=@moeda,dataInicial=@dataInicial,dataFinalCotacao=@dataFinalCotacao)"
                 f"?@moeda='{cod}'&@dataInicial='{data_ini}'&@dataFinalCotacao='{data_fim}'"
-                "&$top=1&$orderby=dataHoraCotacao\%20desc&$format=json"
+                "&$top=1&$orderby=dataHoraCotacao%20desc&$format=json"
             )
             try:
                 resp = await http.get(url)
@@ -216,4 +216,113 @@ def montar_instrucao(com_pesquisa: bool) -> str:
         )
     else:
         extra += (
-            "\nVoce NAO tem pesquisa geral
+            "\nVoce NAO tem pesquisa geral na web habilitada agora. "
+            "Use suas funcoes para clima e cotacoes; se pedirem noticias ou fatos "
+            "atuais externos, diga com simpatia que nao consegue consultar no momento."
+        )
+    return PERSONALIDADE_BASE + extra
+
+
+PADRAO_EMOCAO = re.compile(r"^\s*\[(\w+)\]\s*(.*)$", re.DOTALL)
+
+
+def interpretar(bruto: str) -> dict:
+    bruto = (bruto or "").strip()
+    emocao, fala = "neutro", bruto
+    m = PADRAO_EMOCAO.match(bruto)
+    if m:
+        fala = m.group(2)
+        if m.group(1).lower() in EMOCOES:
+            emocao = m.group(1).lower()
+    fala = re.sub(r"https?://\S+", "", fala)
+    fala = re.sub(r"[*_`#>]+", "", fala)
+    fala = re.sub(r"\s+", " ", fala).strip()
+    return {"texto": fala, "emocao": emocao}
+
+
+def consultas_feitas(r) -> list:
+    try:
+        gm = r.candidates[0].grounding_metadata
+        return list(gm.web_search_queries or []) if gm else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+async def gerar(historico: list, com_pesquisa: bool):
+    ferramentas: list = [buscar_clima, buscar_cotacao]
+    if com_pesquisa:
+        ferramentas.append(types.Tool(google_search=types.GoogleSearch()))
+
+    config = types.GenerateContentConfig(
+        system_instruction=montar_instrucao(com_pesquisa),
+        temperature=0.7,
+        tools=ferramentas,
+    )
+    return await client.aio.models.generate_content(
+        model=MODELO,
+        contents=historico,
+        config=config,
+    )
+
+
+@app.get("/")
+async def saude():
+    return {"status": "ok", "modelo": MODELO, "pesquisa": PESQUISA}
+
+
+async def perguntar(texto: str, historico: list) -> dict:
+    historico.append(types.Content(role="user", parts=[types.Part(text=texto)]))
+    pesquisou = False
+    try:
+        r = None
+        if PESQUISA:
+            try:
+                r = await gerar(historico, True)
+            except Exception as e:  # noqa: BLE001
+                print("Geracao com pesquisa falhou, tentando sem pesquisa:", repr(e))
+        if r is None:
+            r = await gerar(historico, False)
+
+        buscas = consultas_feitas(r)
+        if buscas:
+            print("Pesquisou:", buscas)
+        pesquisou = bool(buscas)
+
+        resp = interpretar(r.text)
+        if not resp["texto"]:
+            raise ValueError("resposta vazia")
+    except Exception as e:  # noqa: BLE001
+        print("Erro ao falar com o Gemini:", repr(e))
+        resp = {
+            "texto": "Hmm, tive um probleminha para pensar. Tenta de novo?",
+            "emocao": "triste",
+        }
+
+    resp["pesquisou"] = pesquisou
+    historico.append(types.Content(role="model", parts=[types.Part(text=resp["texto"])]))
+    del historico[:-MAX_MENSAGENS_HISTORICO]
+    return resp
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    if TOKEN and ws.query_params.get("token") != TOKEN:
+        await ws.close(code=1008)
+        return
+
+    await ws.accept()
+    historico: list = []
+    try:
+        while True:
+            msg = await ws.receive_text()
+            try:
+                dados = json.loads(msg)
+                texto = str(dados.get("texto", "")).strip()
+            except (json.JSONDecodeError, AttributeError):
+                texto = msg.strip()
+            if not texto:
+                continue
+            resp = await perguntar(texto, historico)
+            await ws.send_text(json.dumps(resp, ensure_ascii=False))
+    except WebSocketDisconnect:
+        pass
